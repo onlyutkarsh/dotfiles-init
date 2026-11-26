@@ -189,11 +189,46 @@ else
             { print }
         ' "$config_file")"
     fi
-    printf '# BEGIN dotfiles-init 1Password\nHost github.com\n    HostName github.com\n    User git\n    IdentityFile ~/.ssh/github.pub\n    IdentitiesOnly yes\n\nHost gitlab.com\n    HostName gitlab.com\n    IdentityFile ~/.ssh/gitlab.pub\n\nHost ssh.dev.azure.com vs-ssh.visualstudio.com\n    HostName ssh.dev.azure.com\n    IdentityFile ~/.ssh/ado.pub\n\nHost github.com gitlab.com ssh.dev.azure.com vs-ssh.visualstudio.com\n    IdentityAgent "%s"\n\nHost *\n# END dotfiles-init 1Password\n%s\n' "$agent_socket" "$existing_config" > "$config_file"
+    declare -A host_blocks=(
+        [github]=$'Host github.com\n    HostName github.com\n    User git\n    IdentityFile ~/.ssh/github.pub\n    IdentitiesOnly yes\n'
+        [gitlab]=$'Host gitlab.com\n    HostName gitlab.com\n    IdentityFile ~/.ssh/gitlab.pub\n'
+        [ado]=$'Host ssh.dev.azure.com vs-ssh.visualstudio.com\n    HostName ssh.dev.azure.com\n    IdentityFile ~/.ssh/ado.pub\n'
+    )
+    declare -A host_names=([github]="github.com" [gitlab]="gitlab.com" [ado]="ssh.dev.azure.com vs-ssh.visualstudio.com")
+    selected_keys="${DOTFILES_KEYS:-}"
+    if [ -z "$selected_keys" ] && [ -t 0 ]; then
+        read -r -p "SSH keys to configure (github, gitlab, ado; comma-separated, Enter = all): " selected_keys
+    fi
+    selected_keys="${selected_keys:-github,gitlab,ado}"
+    IFS=', ' read -r -a requested_keys <<< "$selected_keys"
+    for requested in "${requested_keys[@]}"; do
+        [ -z "$requested" ] && continue
+        if [ -z "${host_blocks[${requested,,}]:-}" ]; then
+            log_warning "Unknown key: $requested (valid: github, gitlab, ado)"
+            exit 1
+        fi
+    done
+    key_names=()
+    agent_hosts=""
+    managed_block=$'# BEGIN dotfiles-init 1Password\n'
+    for name in github gitlab ado; do
+        for requested in "${requested_keys[@]}"; do
+            if [ "${requested,,}" = "$name" ]; then
+                key_names+=("$name")
+                managed_block+="${host_blocks[$name]}"$'\n'
+                agent_hosts+="${agent_hosts:+ }${host_names[$name]}"
+                break
+            fi
+        done
+    done
+    managed_block+=$'Host '"$agent_hosts"$'\n    IdentityAgent "'"$agent_socket"$'"\n\nHost *\n# END dotfiles-init 1Password'
+    log_info "Selected SSH keys: ${key_names[*]}"
+    [ -f "$config_file" ] && cp "$config_file" "$config_file.bak"
+    printf '%s\n%s\n' "$managed_block" "$existing_config" > "$config_file"
     chmod 700 "$ssh_dir"
     chmod 600 "$config_file"
     log_success "Configured SSH public-key selectors to match dotfiles"
-    public_keys=(github.pub gitlab.pub ado.pub)
+    public_keys=("${key_names[@]/%/.pub}")
     missing_keys=false
     for public_key in "${public_keys[@]}"; do
         if [ ! -f "$ssh_dir/$public_key" ]; then

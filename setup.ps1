@@ -1,9 +1,12 @@
 # Minimal bootstrap script for Windows
+# Usage: .\setup.ps1 [-Keys github,ado]   (default: prompt; Enter = all)
+# One-liner: $env:DOTFILES_KEYS='github,ado'; iwr <url> | iex
+param([string[]]$Keys)
 $ErrorActionPreference = "Stop"
 
 function Write-Success { param([string]$msg) Write-Host "✓ $msg" -ForegroundColor Green }
 function Write-Info { param([string]$msg) Write-Host "→ $msg" -ForegroundColor Cyan }
-function Write-Warning { param([string]$msg) Write-Host "⚠ $msg" -ForegroundColor Yellow }
+function Write-Warn { param([string]$msg) Write-Host "⚠ $msg" -ForegroundColor Yellow }
 
 Write-Info "Starting Windows bootstrap..."
 
@@ -30,7 +33,9 @@ if ($installedBuckets -notcontains 'extras') {
 
 # Install essential packages
 Write-Info "Installing git, 1password-cli, chezmoi, and autohotkey..."
-scoop install git 1password-cli chezmoi autohotkey
+$installedApps = @((scoop list 6>$null).Name)
+$missingApps = @('git', '1password-cli', 'chezmoi', 'autohotkey') | Where-Object { $installedApps -notcontains $_ }
+if ($missingApps) { scoop install @missingApps }
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to install essential packages (exit code $LASTEXITCODE)."
 }
@@ -50,27 +55,70 @@ $existingConfig = if (Test-Path -LiteralPath $configFile) {
     [System.IO.File]::ReadAllText($configFile)
 } else { '' }
 $existingConfig = $existingConfig -replace '(?ms)^# BEGIN dotfiles-init 1Password\r?\n.*?^# END dotfiles-init 1Password\r?\n', ''
-$agentConfig = @'
-# BEGIN dotfiles-init 1Password
+$blocks = [ordered]@{
+    github = @'
 Host github.com
     HostName github.com
     User git
     IdentityFile ~/.ssh/github.pub
     IdentitiesOnly yes
 
+'@
+    gitlab = @'
 Host gitlab.com
     HostName gitlab.com
     IdentityFile ~/.ssh/gitlab.pub
 
+'@
+    ado = @'
 Host ssh.dev.azure.com vs-ssh.visualstudio.com
     HostName ssh.dev.azure.com
     IdentityFile ~/.ssh/ado.pub
 
-Host *
-# END dotfiles-init 1Password
 '@
+}
+if (-not $Keys -and $env:DOTFILES_KEYS) {
+    $Keys = $env:DOTFILES_KEYS -split '[,\s]+' | Where-Object { $_ }
+}
+if (-not $Keys -and [Console]::IsInputRedirected) {
+    $Keys = @($blocks.Keys)
+}
+if (-not $Keys) {
+    $answer = Read-Host "SSH keys to configure (github, gitlab, ado; comma-separated, Enter = all)"
+    $Keys = if ($answer.Trim()) { $answer -split '[,\s]+' | Where-Object { $_ } } else { @($blocks.Keys) }
+}
+$Keys = @($Keys | ForEach-Object { $_.ToLower() } | Select-Object -Unique)
+$unknown = $Keys | Where-Object { -not $blocks.Contains($_) }
+if ($unknown) {
+    throw "Unknown key(s): $($unknown -join ', '). Valid: $($blocks.Keys -join ', ')"
+}
+$selected = ($blocks.Keys | Where-Object { $Keys -contains $_ } | ForEach-Object { $blocks[$_] }) -join ''
+$agentConfig = "# BEGIN dotfiles-init 1Password`n${selected}Host *`n# END dotfiles-init 1Password"
+Write-Info "Selected SSH keys: $($Keys -join ', ')"
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($configFile, "$agentConfig`n$existingConfig", $utf8)
+if (Test-Path -LiteralPath $configFile -PathType Container) {
+    throw "$configFile is a directory. Remove or rename it, then rerun this script."
+}
+if (Test-Path -LiteralPath $configFile -PathType Leaf) {
+    # Read-only/hidden attributes cause "Access denied" on write
+    $item = Get-Item -LiteralPath $configFile -Force
+    $item.Attributes = $item.Attributes -band -bnot ([System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden)
+}
+$newConfig = "$agentConfig`n$existingConfig"
+$currentConfig = if (Test-Path -LiteralPath $configFile) { [System.IO.File]::ReadAllText($configFile) } else { $null }
+if ($currentConfig -ceq $newConfig) {
+    Write-Info "SSH config already up to date"
+} else {
+    if ($null -ne $currentConfig) {
+        Copy-Item -LiteralPath $configFile -Destination "$configFile.bak" -Force
+        Write-Info "Backed up existing config to config.bak"
+    }
+    try {
+        [System.IO.File]::WriteAllText($configFile, $newConfig, $utf8)
+    } catch {
+        throw "Cannot write $configFile ($($_.Exception.Message)). Close any app using it (e.g. VS Code/ssh) or fix its permissions with: icacls `"$configFile`" /grant `"$env:USERNAME`:F"
+    }
+}
 Write-Success "Configured SSH public-key selectors to match dotfiles"
 
 # Create .gitconfig with 1Password SSH agent configuration
@@ -85,15 +133,15 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host ""
-Write-Warning "Enable the SSH agent in 1Password desktop and unlock the app."
+Write-Warn "Enable the SSH agent in 1Password desktop and unlock the app."
 Write-Info "Register the matching public keys with your Git hosts. Private keys stay in 1Password."
 
-$publicKeys = @('github.pub', 'gitlab.pub', 'ado.pub')
+$publicKeys = @($Keys | ForEach-Object { "$_.pub" })
 $missingKeys = @($publicKeys | Where-Object {
     -not (Test-Path -LiteralPath (Join-Path $sshDir $_) -PathType Leaf)
 })
 if ($missingKeys.Count -gt 0) {
-    Write-Warning "Download these PUBLIC keys from 1Password to ${sshDir}: $($missingKeys -join ', ')"
+    Write-Warn "Download these PUBLIC keys from 1Password to ${sshDir}: $($missingKeys -join ', ')"
     Read-Host "Press Enter after downloading the public keys"
 }
 $sshKeygen = Join-Path $env:WINDIR 'System32/OpenSSH/ssh-keygen.exe'
@@ -109,16 +157,16 @@ foreach ($publicKey in $publicKeys) {
 }
 
 Write-Info "Setting SSH permissions..."
-icacls $sshDir /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+icacls $sshDir /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to set SSH directory permissions (exit code $LASTEXITCODE)."
 }
 if (Test-Path $configFile) {
-    icacls $configFile /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+    icacls $configFile /inheritance:r /grant:r "$($env:USERNAME):F" "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to set SSH config permissions (exit code $LASTEXITCODE)."
     }
-    Write-Success "Set permissions for config (owner only)"
+    Write-Success "Set permissions for config (owner, SYSTEM, Administrators)"
 }
 
 # Initialize chezmoi
